@@ -1,55 +1,20 @@
 import os
 import sys
 from typing import List, Optional, Any, Dict
-from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, status
+from contextlib import AsyncExitStack, asynccontextmanager
+from fastapi import Body, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-# Asegurar importación de motor_rag desde el directorio actual
+# Asegurar importación de módulos locales desde el directorio actual
 try:
     from motor_rag import inicializar_agente
+    from tools import CATALOGO_DOCUMENTOS, enmascarar_pii
+    from mcp_server import configurar_rag_loader, mcp
 except ImportError:
     from .motor_rag import inicializar_agente
-
-# Mapeo de metadatos de documentos normativos oficiales de Banco NovaTerra
-CATALOGO_DOCUMENTOS: Dict[str, Dict[str, str]] = {
-    "1_Politica_Privacidad.pdf": {
-        "id": "DOC-04",
-        "title": "Privacidad y Protección de Datos",
-        "code": "Política de Privacidad ARCO",
-        "tag": "Marco Legal",
-        "updated": "Vigente 2026",
-    },
-    "2_Terminos_Condiciones.pdf": {
-        "id": "DOC-05",
-        "title": "Términos y Condiciones Canales Digitales",
-        "code": "Reglamento de Operaciones",
-        "tag": "Términos Legales",
-        "updated": "Vigente 2026",
-    },
-    "3_FAQ_Transacciones.pdf": {
-        "id": "DOC-03",
-        "title": "Límites de Transferencias",
-        "code": "Política Operativa TEF",
-        "tag": "Seguridad Transaccional",
-        "updated": "Vigente 2026",
-    },
-    "4_Seguridad_Fraude.pdf": {
-        "id": "DOC-01",
-        "title": "Protocolo Ley de Fraudes",
-        "code": "Normativa N° 20.009",
-        "tag": "Protección al Cliente",
-        "updated": "Vigente 2026",
-    },
-    "5_Tarifas_Comisiones.pdf": {
-        "id": "DOC-02",
-        "title": "Tarifario Internacional",
-        "code": "Anexo Tarifas Vigentes",
-        "tag": "Comisiones y Exterior",
-        "updated": "Vigente 2026",
-    },
-}
+    from .tools import CATALOGO_DOCUMENTOS, enmascarar_pii
+    from .mcp_server import configurar_rag_loader, mcp
 
 # Variable global para almacenar el agente RAG instanciado
 agente_rag = None
@@ -63,6 +28,12 @@ def cargar_motor_rag():
         print("[INFO] Motor RAG cargado exitosamente.")
     return agente_rag
 
+# Registrar loader compartido para que MCP reutilice el índice FAISS ya cargado
+configurar_rag_loader(cargar_motor_rag)
+
+# Instanciar sub-aplicación Streamable HTTP de MCP antes del lifespan
+mcp_app = mcp.streamable_http_app()
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Pre-cargar el agente al iniciar el servidor para respuestas inmediatas
@@ -70,32 +41,55 @@ async def lifespan(app: FastAPI):
         cargar_motor_rag()
     except Exception as e:
         print(f"[ALERTA] No se pudo precargar el motor RAG al inicio: {e}")
-    yield
+
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(mcp.session_manager.run())
+        yield
+
+ENABLE_DOCS = os.getenv("ENABLE_DOCS", "false").lower() == "true"
 
 app = FastAPI(
     title="Portal NovaTerra - API Asistente Digital",
     description="Backend oficial para consultas de normativa y asistencia bancaria de Banco NovaTerra",
     version="1.0.0",
-    lifespan=lifespan
+    lifespan=lifespan,
+    docs_url="/api/docs" if ENABLE_DOCS else None,
+    redoc_url="/api/redoc" if ENABLE_DOCS else None,
+    openapi_url="/api/openapi.json" if ENABLE_DOCS else None,
 )
 
-# Configuración de CORS para permitir solicitudes desde el frontend React + Vite
+# Configuración de CORS controlada por entorno (evita wildcard '*' con credenciales)
+_raw_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,https://chatbot-novaterra.duckdns.org",
+)
+ALLOWED_ORIGINS = [o.strip() for o in _raw_origins.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:3000",
-        "*"
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials="*" not in ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )
 
 # Modelos Pydantic para Request / Response
 class ChatRequest(BaseModel):
-    pregunta: str = Field(..., description="Consulta del cliente o colaborador bancario")
+    pregunta: str = Field(
+        ...,
+        min_length=3,
+        max_length=500,
+        description="Consulta del cliente o colaborador bancario sobre normativa vigente",
+        examples=["¿Cuál es el límite de transferencia para un destinatario nuevo?"],
+    )
+
+class DocumentoCatalogo(BaseModel):
+    id: str
+    archivo: str
+    title: str
+    code: str
+    tag: str
+    updated: str
 
 class FuenteDocumento(BaseModel):
     archivo: str
@@ -115,11 +109,19 @@ class DocumentoReferencia(BaseModel):
 class ChatResponse(BaseModel):
     respuesta: str
     fuentes: List[FuenteDocumento]
+    herramientas_usadas: List[str] = Field(
+        default_factory=list,
+        description="Herramientas invocadas dinámicamente por el agente mediante Tool Calling",
+    )
+    pii_enmascarado: bool = Field(
+        default=False,
+        description="Indica si se detectó y enmascaró información personal sensible antes de consultar al LLM",
+    )
     documento: Optional[DocumentoReferencia] = None
     kpis: Optional[List[Dict[str, str]]] = None
     steps: Optional[List[str]] = None
 
-@app.get("/")
+@app.get("/", tags=["Operación"], summary="Estado general de la API")
 def estado_api():
     """Endpoint raíz para verificar el estado de la API."""
     return {
@@ -129,7 +131,7 @@ def estado_api():
         "version": "1.0.0"
     }
 
-@app.get("/api/health")
+@app.get("/api/health", tags=["Operación"], summary="Healthcheck del servicio")
 def health_check():
     """Endpoint de salud del servicio."""
     return {
@@ -137,8 +139,80 @@ def health_check():
         "agente_inicializado": agente_rag is not None
     }
 
-@app.post("/api/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest):
+@app.get(
+    "/api/documentos",
+    response_model=List[DocumentoCatalogo],
+    tags=["Normativa"],
+    summary="Listar documentos normativos vigentes",
+)
+def listar_documentos():
+    """Retorna el catálogo oficial de documentos normativos indexados."""
+    documentos = [
+        DocumentoCatalogo(archivo=archivo, **meta)
+        for archivo, meta in CATALOGO_DOCUMENTOS.items()
+    ]
+    return sorted(documentos, key=lambda d: d.id)
+
+@app.get(
+    "/api/documentos/{doc_id}",
+    response_model=DocumentoCatalogo,
+    tags=["Normativa"],
+    summary="Obtener detalle de un documento normativo por ID",
+    responses={404: {"description": "Documento normativo no encontrado"}},
+)
+def obtener_documento(doc_id: str):
+    """Retorna los metadatos oficiales de un documento normativo específico (ej. DOC-01)."""
+    objetivo = doc_id.strip().upper()
+    for archivo, meta in CATALOGO_DOCUMENTOS.items():
+        if meta["id"].upper() == objetivo:
+            return DocumentoCatalogo(archivo=archivo, **meta)
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=f"No se encontró el documento normativo '{doc_id}'.",
+    )
+
+@app.post(
+    "/api/chat",
+    response_model=ChatResponse,
+    tags=["Asistente RAG"],
+    summary="Consultar normativa bancaria mediante RAG",
+    responses={
+        400: {"description": "La pregunta está vacía o es inválida"},
+        429: {"description": "Límite de consultas excedido (Rate Limit)"},
+        500: {"description": "Error interno al procesar la consulta"},
+    },
+)
+async def chat(
+    request: ChatRequest = Body(
+        ...,
+        openapi_examples={
+            "limites_tef": {
+                "summary": "Límites de transferencias (TEF)",
+                "value": {
+                    "pregunta": "¿Cuál es el límite de transferencia para un destinatario nuevo?"
+                },
+            },
+            "ley_fraudes": {
+                "summary": "Protocolo Ley de Fraudes (20.009)",
+                "value": {
+                    "pregunta": "¿Cuál es el plazo de restitución por fraude según la Ley 20.009?"
+                },
+            },
+            "tarifas_exterior": {
+                "summary": "Cálculo de comisión giro extranjero (Tool Calling)",
+                "value": {
+                    "pregunta": "Si giro 400 dólares en un cajero del extranjero, ¿cuánto me cobran de comisión?"
+                },
+            },
+            "validar_tef": {
+                "summary": "Validación de transferencia TEF (Tool Calling)",
+                "value": {
+                    "pregunta": "¿Puedo transferir $300.000 a un destinatario nuevo desde mi cuenta persona? ¿Necesito NovaPass?"
+                },
+            },
+        },
+    )
+):
     """
     Endpoint principal de inferencia RAG.
     Recibe la pregunta, consulta la base documental y retorna la respuesta con metadatos oficiales.
@@ -150,15 +224,20 @@ async def chat(request: ChatRequest):
             detail="La pregunta no puede estar vacía."
         )
 
+    pregunta_sanitizada, pii_detectado = enmascarar_pii(pregunta)
+    if pii_detectado:
+        print(f"[SEGURIDAD] PII enmascarado antes de inferencia LLM: {', '.join(pii_detectado)}")
+
     try:
         agente = cargar_motor_rag()
         if agente is None:
             raise RuntimeError("El agente no se encuentra disponible.")
 
-        # Invocación de la cadena LangChain RAG
-        resultado = agente.invoke({"input": pregunta})
+        # Invocación del agente con Tool Calling y RAG sobre texto sanitizado
+        resultado = agente.invoke({"input": pregunta_sanitizada})
         texto_respuesta = resultado.get("answer", "")
         context_docs = resultado.get("context", [])
+        herramientas_usadas = resultado.get("tools_used", [])
 
         # Procesar fuentes y metadatos
         fuentes: List[FuenteDocumento] = []
@@ -219,6 +298,8 @@ async def chat(request: ChatRequest):
         return ChatResponse(
             respuesta=texto_respuesta,
             fuentes=fuentes,
+            herramientas_usadas=herramientas_usadas,
+            pii_enmascarado=bool(pii_detectado),
             documento=doc_referencia,
             kpis=[],
             steps=[]
@@ -232,6 +313,9 @@ async def chat(request: ChatRequest):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Ocurrió un error al procesar la consulta en la normativa bancaria."
         )
+
+# Montar servidor MCP Streamable HTTP bajo /api/mcp (después de las rutas REST /api/*)
+app.mount("/api", mcp_app)
 
 if __name__ == "__main__":
     import uvicorn
